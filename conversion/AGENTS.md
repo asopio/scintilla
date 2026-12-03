@@ -161,7 +161,7 @@ Raw per-page model outputs are cached in `raw_pages/page-NN.txt`, so interrupted
 
 - `-o, --output` — output directory (default: the PDF's directory, as in `example_docs/evian/`)
 - `--dpi` — page render DPI, default `150`
-- `--llm-base-url` — default `http://127.0.0.1:8000/v1` (the dsocr2 pod — not the Qwen `:8008` endpoint)
+- `--llm-base-url` — default `http://127.0.0.1:8008/v1` (the shared GAIL LLM router serving `deepseek-ocr2`; both models are reached on `:8008`)
 - `--model` — default `deepseek-ocr2`
 - `--api-key` — default `EMPTY`
 - `--temperature` (default `0`), `--max-tokens` (default `8180`), `--request-timeout` (default `600`)
@@ -177,7 +177,7 @@ Raw per-page model outputs are cached in `raw_pages/page-NN.txt`, so interrupted
 
 ## DSOCR2 + Qwen3.8 collation & review pipeline
 
-Two-model pipeline that turns DSOCR2's raw per-page OCR into clean, canonical Markdown: DSOCR2 (`:18000`) does the OCR, Qwen3.8 (`:8008`) collates the OCR'd pages and an agentic reviewer repairs the result.
+Two-model pipeline that turns DSOCR2's raw per-page OCR into clean, canonical Markdown: DSOCR2 does the OCR, Qwen3.8 collates the OCR'd pages and an agentic reviewer repairs the result. Both models are served on the same port (`:8008`) through the shared GAIL LLM router, which routes requests by model name (served names: `deepseek-ocr2` and `qwen3.8-27b-fp8` — the Qwen alias changed from `Qwen/Qwen3.8-27B-FP8` in the current deployment). Note: the router does not answer model-less requests such as `GET /v1/models` (it returns 503 "no reachable vllm backend"), so the scripts' fail-fast reachability check probes with a 1-token completion against the named model (`probe_endpoint` in `pdf_to_markdown_dsocr2.py`) instead of listing models. The current OCR deployment also refuses per-request chat templates ("--trust-request-chat-template is not set"), so OCR requests pass only `skip_special_tokens: false` (`OCR_EXTRA_BODY`).
 
 - `pdf_to_markdown_dsocr2_qwen.py` — single-document entry point.
 - `pdf_to_markdown_dsocr2_qwen_fast.py` — batch entry point (a thread pool OCRs pages from one or many PDFs while a small dedicated set of collation workers runs the per-document pipeline; `--collation-workers`, default `workers//16 + 1`, reserves threads for collation so OCR of later documents overlaps collation of earlier ones).

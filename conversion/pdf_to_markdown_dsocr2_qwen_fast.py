@@ -42,8 +42,8 @@ following the workflow of ``pdf_md_convert_vlm_fast.py``:
       4    deterministic merge -> ``md/<stem>_qwen_final.md`` + global
            checks + ``collate_report.json``
 
-  Because the pool and the collation workers hit different servers
-  (DSOCR2 ``:18000`` vs Qwen ``:8008``), OCR of later documents
+  Because the pool and the collation workers hit different models
+  (DSOCR2 for OCR, Qwen3.8 for collation), OCR of later documents
   overlaps with collation of earlier ones.  Each document's pipeline
   stays sequential (one worker owns it at a time); with more than one
   collation worker, different documents' Qwen jobs may also run
@@ -119,10 +119,12 @@ from openai import OpenAI
 import dsocr2_postprocess
 from pdf_to_markdown_agentic import get_pdf_page_count, render_pdf_page
 from pdf_to_markdown_dsocr2 import (
+    OCR_EXTRA_BODY,
     build_raw_dump,
     crop_figures,
     ocr_page_image,
     page_width,
+    probe_endpoint,
 )
 from pdf_to_markdown_dsocr2_qwen import (
     Chunk,
@@ -1019,9 +1021,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="skip documents with more than this many pages "
                         "(default: 0 = no limit; --max-pages is the "
                         "per-Qwen-job cap, a different thing)")
-    p.add_argument("--dsocr2-base-url", default="http://127.0.0.1:18000/v1",
-                   help="OpenAI-compatible base URL of the DSOCR2 vLLM pod "
-                        "(default: %(default)s)")
+    # NB: with the new LLM router on GAIL, both models are served on
+    # port 8008 (previously DSOCR2 had its own :18000 port forward).
+    p.add_argument("--dsocr2-base-url", default="http://127.0.0.1:8008/v1",
+                   help="OpenAI-compatible base URL of the DSOCR2 endpoint "
+                        "(plain vLLM pod, or the shared GAIL LLM router; "
+                        "default: %(default)s)")
     p.add_argument("--dsocr2-model", default="deepseek-ocr2",
                    help="served DSOCR2 model name (default: %(default)s)")
     p.add_argument("--dsocr2-api-key", default="EMPTY")
@@ -1059,9 +1064,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "OCR, no collation")
     # stage 2 (Qwen collation, on the collation worker threads)
     p.add_argument("--qwen-base-url", default="http://127.0.0.1:8008/v1",
-                   help="OpenAI-compatible base URL of the Qwen3.8 vLLM "
-                        "pod (default: %(default)s)")
-    p.add_argument("--qwen-model", default="Qwen/Qwen3.8-27B-FP8",
+                   help="OpenAI-compatible base URL of the Qwen3.8 "
+                        "endpoint (plain vLLM pod, or the shared GAIL "
+                        "LLM router; default: %(default)s)")
+    p.add_argument("--qwen-model", default="qwen3.8-27b-fp8",
                    help="served Qwen model name (default: %(default)s)")
     p.add_argument("--qwen-api-key", default="EMPTY")
     p.add_argument("--qwen-timeout", type=float, default=7200.0,
@@ -1317,33 +1323,33 @@ def main(argv: list[str] | None = None) -> int:
                  or (desc_enabled and bool(desc_jobs)))
 
     if need_ocr:
-        client = _get_dsocr2_client(args.dsocr2_base_url,
-                                    args.dsocr2_api_key,
-                                    args.dsocr2_timeout,
-                                    args.dsocr2_retries)
         try:
-            models = [m.id for m in client.models.list().data]
-        except Exception as exc:
-            print(f"error: cannot reach DSOCR2 server at "
-                  f"{args.dsocr2_base_url}: {exc}", file=sys.stderr)
-            print("hint: is the dsocr2 pod up and the port forward "
-                  "(18000) alive?", file=sys.stderr)
+            models = probe_endpoint(
+                "DSOCR2", args.dsocr2_base_url, args.dsocr2_api_key,
+                args.dsocr2_model,
+                # same extra_body the OCR requests themselves use
+                extra_body=OCR_EXTRA_BODY)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            print("hint: with the GAIL LLM router, requests are routed by "
+                  "model name; the 1-token probe above shows which "
+                  "backend it tried (a 503 'no reachable vllm backend' "
+                  "means the deepseek-ocr2 vLLM pods are down, not the "
+                  "router). Otherwise: is the dsocr2 pod up and its port "
+                  "forward alive?", file=sys.stderr)
             return 1
-        if args.dsocr2_model not in models:
+        if models is not None and args.dsocr2_model not in models:
             print(f"warning: model {args.dsocr2_model!r} not in served "
                   f"models {models}", file=sys.stderr)
 
     if need_qwen:
-        qclient = OpenAI(base_url=args.qwen_base_url,
-                         api_key=args.qwen_api_key,
-                         timeout=httpx.Timeout(60.0, connect=10.0))
         try:
-            qmodels = [m.id for m in qclient.models.list().data]
-        except Exception as exc:
-            print(f"error: cannot reach Qwen server at "
-                  f"{args.qwen_base_url}: {exc}", file=sys.stderr)
+            qmodels = probe_endpoint("Qwen", args.qwen_base_url,
+                                     args.qwen_api_key, args.qwen_model)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
             return 1
-        if args.qwen_model not in qmodels:
+        if qmodels is not None and args.qwen_model not in qmodels:
             print(f"warning: model {args.qwen_model!r} not in served "
                   f"models {qmodels}", file=sys.stderr)
 

@@ -19,10 +19,9 @@ Server contract (see vllm_deepseek_ocr2.yaml at the repo root):
   model name `deepseek-ocr2`, prompt
   `<|grounding|>Convert the document to markdown.`, one page image per
   request; the server keeps the layout tokens in the output because
-  skip_special_tokens is false.  The tokenizer defines no chat template,
-  so each request also passes a per-request `chat_template` (BOS +
-  echo-of-content) with `add_generation_prompt: false`, and the image
-  part precedes the text part.
+  skip_special_tokens is false.  The current deployment applies its
+  own chat template and refuses per-request chat templates, so the
+  image part simply precedes the text part.
 
 Output layout (default: the PDF's own directory, as in
 example_docs/evian/):
@@ -57,15 +56,12 @@ from pdf_to_markdown_agentic import encode_image, get_pdf_page_count, render_pdf
 import dsocr2_postprocess
 
 GROUNDING_PROMPT = "<|grounding|>Convert the document to markdown."
-# The dsocr2 tokenizer defines no chat template, so vLLM's chat endpoint
-# rejects requests unless one is supplied.  The model expects the raw
-# reference prompt with no chat framing: BOS + "<image>\n<|grounding|>...".
-# vLLM renders the image part as the placeholder "<image>" in the
-# (string) content, so the template just echoes the message content.
-BOS = "<\uFF5Cbegin\u2581of\u2581sentence\uFF5C>"
-CHAT_TEMPLATE = (BOS +
-                 "{% for message in messages %}"
-                 "{{ message['content'] }}{% endfor %}")
+# extra_body for every dsocr2 request.  The current GAIL router
+# deployment applies its own chat template and REFUSES per-request
+# chat templates ("--trust-request-chat-template is not set"), so only
+# skip_special_tokens is passed: it keeps the <|ref|>/<|det|>
+# grounding tokens in the raw output that figure cropping relies on.
+OCR_EXTRA_BODY = {"skip_special_tokens": False}
 IMAGE_MARKER_RE = re.compile(r"<\|ref\|>image<\|/ref\|><\|det\|>(.*?)<\|/det\|>")
 
 
@@ -157,11 +153,7 @@ def ocr_page_image(
         }],
         temperature=temperature,
         max_tokens=max_tokens,
-        extra_body={
-            "skip_special_tokens": False,
-            "chat_template": CHAT_TEMPLATE,
-            "add_generation_prompt": False,
-        },
+        extra_body=OCR_EXTRA_BODY,
     )
     return (resp.choices[0].message.content or "").strip("\n")
 
@@ -217,6 +209,51 @@ def ocr_pages(
     else:
         print(f"  All {len(results)} raw page(s) cached in {raw_dir}")
     return results
+
+
+# ---------------------------------------------------------------------------
+# Endpoint probing (fail-fast preflight)
+# ---------------------------------------------------------------------------
+
+def probe_endpoint(label: str, base_url: str, api_key: str, model: str,
+                   extra_body: dict | None = None,
+                   timeout: float = 60.0) -> list[str] | None:
+    """Check an OpenAI-compatible endpoint before making real calls.
+
+    Works with both topologies:
+
+    * a plain vLLM pod answers ``GET /v1/models``; the served model
+      list is returned so the caller can validate the requested name;
+    * the GAIL LLM router (all models on ``:8008``) routes requests by
+      their ``model`` field and answers model-less requests such as
+      ``/v1/models`` with 503 "no reachable vllm backend".  When the
+      model list is unavailable, a 1-token chat completion with the
+      exact ``model`` name is sent instead: it proves reachability,
+      routing, and that the model is actually served (``None`` is
+      returned on success).
+
+    ``extra_body`` is passed through to the probe completion -- for
+    ``deepseek-ocr2`` it must carry the same ``skip_special_tokens``
+    framing as the real OCR requests.  Raises
+    ``RuntimeError`` (both failures in the message) when the endpoint
+    is unusable.
+    """
+    client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
+    try:
+        return [m.id for m in client.models.list().data]
+    except Exception as list_exc:
+        try:
+            client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=1,
+                **({"extra_body": extra_body} if extra_body else {}))
+        except Exception as probe_exc:
+            raise RuntimeError(
+                f"{label} endpoint at {base_url} is not usable for "
+                f"model {model!r}: /v1/models -> {list_exc}; "
+                f"1-token probe -> {probe_exc}") from probe_exc
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -339,9 +376,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Last page, 0-indexed, exclusive (default: end of PDF)")
     p.add_argument("--npages-parallel", type=int, default=8,
                    help="Parallelism for page rendering and OCR (default: 8)")
-    p.add_argument("--llm-base-url", default="http://127.0.0.1:8000/v1",
-                   help="OpenAI-compatible base URL of the vLLM dsocr2 pod "
-                        "(default: %(default)s)")
+    p.add_argument("--llm-base-url", default="http://127.0.0.1:8008/v1",
+                   help="OpenAI-compatible base URL of the dsocr2 endpoint "
+                        "(plain vLLM pod, or the shared GAIL LLM router "
+                        "serving `deepseek-ocr2`; default: %(default)s)")
     p.add_argument("--model", default="deepseek-ocr2",
                    help="Served model name (default: %(default)s)")
     p.add_argument("--api-key", default="EMPTY",
@@ -390,12 +428,18 @@ def main() -> int:
     client = OpenAI(base_url=args.llm_base_url, api_key=args.api_key,
                     timeout=args.request_timeout)
     try:
-        client.models.list()
-    except Exception as exc:
-        print(f"error: cannot reach the vLLM server at {args.llm_base_url}: {exc}",
-              file=sys.stderr)
-        print("hint: start the dsocr2 pod (deploy_dsocr2_retry.sh) and make "
-              "port 8000 reachable", file=sys.stderr)
+        probe_endpoint(
+            "DSOCR2", args.llm_base_url, args.api_key, args.model,
+            # same extra_body the OCR requests themselves use
+            extra_body=OCR_EXTRA_BODY)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        print("hint: with the GAIL LLM router, requests are routed by "
+              "model name; the 1-token probe above shows which backend "
+              "it tried (a 503 'no reachable vllm backend' means the "
+              "deepseek-ocr2 vLLM pods are down, not the router). "
+              "Otherwise: start the dsocr2 pod (deploy_dsocr2_retry.sh) "
+              "and make its port reachable", file=sys.stderr)
         return 1
 
     outdir.mkdir(parents=True, exist_ok=True)
