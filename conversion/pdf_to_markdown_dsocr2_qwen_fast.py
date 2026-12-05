@@ -635,7 +635,8 @@ class _CollateContext:
             with self._lock:
                 if self._counter is None:
                     self._counter = TokenCounter(self.args.qwen_model,
-                                                 self.args.qwen_base_url)
+                                                  self.args.qwen_base_url,
+                                                  self.args.qwen_tokenizer)
                     self._counter(
                         "calibration")  # load the tokenizer up front
         return self._counter
@@ -656,6 +657,11 @@ class _CollateContext:
         # port-forward chain used to hang the review agent (observed
         # 2026-10-30: ~45 min in read()). 900 s is ample for a short
         # edit/validate agent turn.
+        # Thinking is explicitly OFF (as in the collation stage): with
+        # the server default (thinking on) a single review call in a
+        # ~260k-token context generated for hours (observed 2026-12-05:
+        # 5.9-6.1 h per llm_start -> llm_end), which stalled whole
+        # months of the sweep on one chunk.
         if self._review_llm is None:
             with self._lock:
                 if self._review_llm is None:
@@ -663,7 +669,9 @@ class _CollateContext:
                         model=self.args.qwen_model,
                         api_key=self.args.qwen_api_key,
                         base_url=self.args.qwen_base_url,
-                        temperature=0, max_retries=1, timeout=900)
+                        temperature=0, max_retries=1, timeout=900,
+                        extra_body={"chat_template_kwargs":
+                                    {"enable_thinking": False}})
         return self._review_llm
 
 
@@ -1069,6 +1077,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "LLM router; default: %(default)s)")
     p.add_argument("--qwen-model", default="qwen3.8-27b-fp8",
                    help="served Qwen model name (default: %(default)s)")
+    p.add_argument("--qwen-tokenizer", default=None,
+                   help="local path or HF repo name for the token-budget "
+                        "tokenizer, when the served alias is not itself "
+                        "resolvable (default: the --qwen-model value)")
     p.add_argument("--qwen-api-key", default="EMPTY")
     p.add_argument("--qwen-timeout", type=float, default=7200.0,
                    help="per collation call timeout in seconds (default: "

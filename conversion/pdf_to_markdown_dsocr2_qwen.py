@@ -240,13 +240,21 @@ class TokenCounter:
     """Count Qwen3.8 tokens: local tokenizer first (verified identical
     to the server), server ``/tokenize`` second, char/2.5 heuristic
     last (conservative for LaTeX-heavy OCR text).
+
+    ``local_model`` may name a local path or HF repo for the tokenizer
+    when the served alias (e.g. ``qwen3.8-27b-fp8``) is not itself a
+    resolvable tokenizer name.
     """
 
-    def __init__(self, model: str, base_url: str):
+    def __init__(self, model: str, base_url: str,
+                 local_model: str | None = None):
         self.model = model
+        self.local_model = local_model or model
         self.base_url = base_url.rstrip("/")
         self._tk = None
         self._local_tried = False
+        self._server_unavailable = False
+        self._server_warned = False
 
     def _load_local(self) -> None:
         if self._local_tried:
@@ -254,22 +262,36 @@ class TokenCounter:
         self._local_tried = True
         try:
             from transformers import AutoTokenizer
-            self._tk = AutoTokenizer.from_pretrained(self.model)
-            print("  tokenizer: local transformers")
+            self._tk = AutoTokenizer.from_pretrained(self.local_model)
+            print(f"  tokenizer: local transformers ({self.local_model})")
         except Exception as exc:
-            print(f"  warning: local tokenizer unavailable ({exc}); "
-                  f"will use server /tokenize", file=sys.stderr)
+            print(f"  warning: local tokenizer unavailable for "
+                  f"{self.local_model!r} ({exc}); will use server "
+                  f"/tokenize", file=sys.stderr)
 
     def _server_count(self, text: str) -> int | None:
+        if self._server_unavailable:
+            return None
         try:
             with httpx.Client(timeout=120.0) as client:
                 r = client.post(
                     f"{self.base_url}/tokenize",
                     json={"model": self.model, "prompt": text})
-                if r.status_code == 200:
-                    return int(r.json()["count"])
-        except Exception:
-            pass
+        except Exception as exc:
+            if not self._server_warned:
+                self._server_warned = True
+                print(f"  warning: server /tokenize unreachable "
+                      f"({exc.__class__.__name__}); heuristic fallback",
+                      file=sys.stderr)
+            return None
+        if r.status_code == 200:
+            return int(r.json()["count"])
+        # HTTP error (404/405/...): this deployment has no /tokenize
+        # endpoint (the GAIL router doesn't expose one).  Remember it
+        # instead of paying the ~2 s round trip on every single count.
+        self._server_unavailable = True
+        print(f"  warning: server /tokenize returned {r.status_code}; "
+              f"using char/2.5 heuristic", file=sys.stderr)
         return None
 
     def __call__(self, text: str) -> int:
@@ -1049,6 +1071,16 @@ _katex_cleanup_state = {
     "lock": threading.Lock(),
 }
 
+# Wall-clock cap for one node-CLI KaTeX compile.  A healthy compile is
+# ~5 ms warm / ~110 ms cold (node start-up); 120 s is two orders of
+# magnitude beyond that, so it only bites when the CLI is genuinely
+# wedged (observed 2026-12-05: a CLI that inherited the batch job's
+# pty sat in its event loop for 18+ min with 0 CPU, hanging the whole
+# document review on proc.wait()).
+_KATEX_NODE_TIMEOUT_S = 120.0
+
+_katex_guard_state = {"installed": False, "lock": threading.Lock()}
+
 
 def _throttled_katex_cleanup() -> None:
     state = _katex_cleanup_state
@@ -1074,6 +1106,85 @@ def _install_throttled_katex_cleanup(wrapper) -> None:
         state["installed"] = True
 
 
+def _make_guarded_write_tex2html(wrapper):
+    """Build a drop-in replacement for ``wrapper._write_tex2html``.
+
+    Same behavior as the library's version (input file, ``--input`` /
+    ``--output`` CLI args, KatexError on non-zero exit) with two safety
+    changes:
+
+    - ``stdin=subprocess.DEVNULL`` — the node CLI must never inherit
+      the batch job's terminal/stdio; an inherited pty is exactly how
+      it wedged the 2026-12-05 review sweep.
+    - ``communicate(timeout=...)`` instead of ``wait()`` + deferred
+      pipe reads — bounds the whole call (kills a wedged CLI) and
+      avoids the library's latent pipe-buffer deadlock (the stock code
+      waits for exit before draining the pipes).
+    """
+
+    def guarded(cmd_parts, tex, tmp_output_file):
+        tmp_input_file = (wrapper.CACHE_DIR
+                          / tmp_output_file.name.replace('.html', '.tex'))
+        input_data = tex.encode(wrapper.KATEX_INPUT_ENCODING)
+        wrapper.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with wrapper._atomic_writable_path(tmp_input_file) as tmp_path:
+            with tmp_path.open(mode='wb') as fobj:
+                fobj.write(input_data)
+        cmd_parts = list(cmd_parts)
+        cmd_parts.extend(['--input', str(tmp_input_file),
+                          '--output', str(tmp_output_file)])
+        try:
+            proc = subprocess.Popen(cmd_parts, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL)
+            try:
+                stdout_b, errout_b = proc.communicate(
+                    timeout=_KATEX_NODE_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise wrapper.KatexError(
+                    "Error processing '{0}': katex_cli did not finish "
+                    "within {1} s (killed)".format(
+                        tex, _KATEX_NODE_TIMEOUT_S)) from None
+            ret_code = proc.returncode
+            if ret_code < 0:
+                signame = wrapper.SIG_NAME_BY_NUM.get(abs(ret_code),
+                                                      str(abs(ret_code)))
+                raise wrapper.KatexError(
+                    "Error processing '{0}': katex_cli process ended "
+                    "with code {1} ({2})".format(tex, ret_code, signame))
+            elif ret_code > 0:
+                output = (stdout_b.decode(wrapper.KATEX_OUTPUT_ENCODING,
+                                           'replace')
+                          + '\n'
+                          + errout_b.decode(wrapper.KATEX_OUTPUT_ENCODING,
+                                            'replace')).strip()
+                raise wrapper.KatexError(
+                    "Error processing '{0}': {1}".format(tex, output))
+        finally:
+            try:
+                tmp_input_file.unlink()
+            except FileNotFoundError:
+                pass
+
+    return guarded
+
+
+def _install_katex_subprocess_guard(wrapper) -> None:
+    """Replace markdown_katex's ``_write_tex2html`` with the guarded
+    version (bounded, tty-detached node spawn — see
+    ``_make_guarded_write_tex2html``).  Install once; safe to call on
+    every ``check_katex``."""
+    if _katex_guard_state["installed"]:
+        return
+    with _katex_guard_state["lock"]:
+        if _katex_guard_state["installed"]:
+            return
+        wrapper._write_tex2html = _make_guarded_write_tex2html(wrapper)
+        _katex_guard_state["installed"] = True
+
+
 def check_katex(text: str) -> list[str]:
     """Compile every math span with KaTeX and return the failures."""
     if not _ensure_katex_bin():
@@ -1082,6 +1193,7 @@ def check_katex(text: str) -> list[str]:
         return []
     from markdown_katex import wrapper
     _install_throttled_katex_cleanup(wrapper)
+    _install_katex_subprocess_guard(wrapper)
     problems: list[str] = []
     for tex, display in _katex_transform(text):
         opts = {"display-mode": True} if display else {}
@@ -1433,6 +1545,48 @@ class ReviewTraceHandler(BaseCallbackHandler):
                    {"error": repr(error)})
 
 
+# Wall-clock cap for one agentic review iteration (a full
+# validate -> agent fix -> validate pass).  The per-call socket timeout
+# alone is not a real bound: with Qwen thinking left enabled, a single
+# call in a ~260k-token context streamed for hours (observed 2026-12-05:
+# 5.9-6.1 h llm_start -> llm_end gaps in a review trace), and a pod
+# mid-restart can orphan a request entirely.  30 min is generous for an
+# edit/validate turn with thinking disabled.
+REVIEW_INVOKE_TIMEOUT_S = 1800.0
+
+
+class _WallclockTimeout(Exception):
+    """Raised by ``_run_within_wallclock`` when fn() exceeds its budget."""
+
+
+def _run_within_wallclock(fn, timeout_s: float):
+    """Run ``fn()`` on a daemon thread and wait up to ``timeout_s``.
+
+    Returns fn()'s result, re-raising any exception it threw.  On
+    timeout the worker is abandoned: daemon threads cannot keep the
+    process alive at exit, and the in-flight work dies with its own
+    socket timeouts.  ``agent.invoke`` (a LangGraph run) cannot be
+    cancelled from outside, so this is the only reliable way to cap a
+    hung iteration without freezing the whole sweep.
+    """
+    box: dict = {}
+
+    def runner() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            box["error"] = exc
+
+    t = threading.Thread(target=runner, name="review-invoke", daemon=True)
+    t.start()
+    t.join(timeout_s)
+    if t.is_alive():
+        raise _WallclockTimeout(timeout_s)
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 def review_chunk(
     chunk_path: Path,
     pages: list[int],
@@ -1444,8 +1598,8 @@ def review_chunk(
     trace_path: Path | None = None,
 ) -> str:
     """validate -> (agent fix -> validate)*, up to max_iterations agent
-    runs.  Returns 'clean', 'dirty', or 'agent_error' and appends
-    iteration records to ``log``.
+    runs.  Returns 'clean', 'dirty', 'agent_error', or 'review_timeout'
+    and appends iteration records to ``log``.
 
     When ``trace_path`` is given, the full agent conversation (every LLM
     call and tool call, via the LangChain callback API) is additionally
@@ -1510,13 +1664,22 @@ def review_chunk(
                 "'<!-- Figure k, description: ... -->' comment lines."
             )
             try:
-                result = agent.invoke(
-                    {"messages": [HumanMessage(content=task)]},
-                    config=invoke_config)
+                result = _run_within_wallclock(
+                    lambda: agent.invoke(
+                        {"messages": [HumanMessage(content=task)]},
+                        config=invoke_config),
+                    REVIEW_INVOKE_TIMEOUT_S)
                 output = (result.content if hasattr(result, "content")
                           else str(result))
                 record["agent_output_tail"] = (output or "")[-400:]
                 record["status"] = "agent_ran"
+            except _WallclockTimeout as exc:
+                record["status"] = "review_timeout"
+                record["error"] = (
+                    f"agent iteration exceeded {exc.args[0]:.0f}s wall "
+                    "clock; abandoned, chunk left as-is")
+                log.append(record)
+                return "review_timeout"
             except Exception as exc:
                 record["status"] = "agent_error"
                 record["error"] = str(exc)[:400]
@@ -1639,6 +1802,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "LLM router; default: %(default)s)")
     p.add_argument("--qwen-model", default="qwen3.8-27b-fp8",
                    help="Served Qwen model name (default: %(default)s)")
+    p.add_argument("--qwen-tokenizer", default=None,
+                   help="local path or HF repo name for the token-budget "
+                        "tokenizer, when the served alias is not itself "
+                        "resolvable (default: the --qwen-model value)")
     p.add_argument("--qwen-api-key", default="EMPTY")
     p.add_argument("--qwen-timeout", type=float, default=7200.0,
                    help="Per-collation-call timeout in seconds (default: "
@@ -1838,7 +2005,8 @@ def main() -> int:
             (1, join_slides(post_sections))]
         chunk_width = 2
     else:
-        counter = TokenCounter(args.qwen_model, args.qwen_base_url)
+        counter = TokenCounter(args.qwen_model, args.qwen_base_url,
+                               args.qwen_tokenizer)
         counter("calibration")  # load the tokenizer up front
 
         if args.collate_input == "raw":
@@ -1942,10 +2110,17 @@ def main() -> int:
         # ssh port-forward chain used to hang the whole sweep in the
         # review agent (observed 2026-10-30: ~45 min in read()).
         # 900 s is ample for a short edit/validate agent turn.
+        # Thinking is explicitly OFF (as in the collation stage): with
+        # the server default (thinking on) a single review call in a
+        # ~260k-token context generated for hours (observed 2026-12-05:
+        # 5.9-6.1 h per llm_start -> llm_end), which is what made the
+        # review step look "suspiciously slow" next to OCR.
         llm_review = ChatOpenAI(
             model=args.qwen_model, api_key=args.qwen_api_key,
             base_url=args.qwen_base_url, temperature=0,
-            max_retries=1, timeout=900)
+            max_retries=1, timeout=900,
+            extra_body={"chat_template_kwargs":
+                        {"enable_thinking": False}})
         for idx, text in chunk_texts:
             label = f"{idx:0{chunk_width}d}"
             chunk_path = chunks_dir / f"{label}_{stem}.md"

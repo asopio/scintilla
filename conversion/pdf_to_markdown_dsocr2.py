@@ -50,6 +50,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from PIL import Image
 from openai import OpenAI
 
 from pdf_to_markdown_agentic import encode_image, get_pdf_page_count, render_pdf_page
@@ -68,6 +69,22 @@ IMAGE_MARKER_RE = re.compile(r"<\|ref\|>image<\|/ref\|><\|det\|>(.*?)<\|/det\|>"
 def page_width(total_pages: int) -> int:
     """Zero-padding width for page numbers (>= 2, matches the sample)."""
     return max(2, len(str(total_pages)))
+
+
+def png_readable(path: Path) -> bool:
+    """True if ``path`` is a fully readable PNG.
+
+    Guards against truncated page images: a ``pdftoppm`` killed
+    mid-write (e.g. by a node reboot) leaves a cached PNG that OCR then
+    rejects with ``400 image file is truncated`` on every re-run, so
+    the document would abort forever without re-rendering it.
+    """
+    try:
+        with Image.open(path) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +117,13 @@ def ensure_page_images(
         if force and p.exists():
             p.unlink()
         if p.exists():
-            paths[n] = str(p)
+            if png_readable(p):
+                paths[n] = str(p)
+            else:
+                print(f"  warning: cached page image {p.name} is not a "
+                      f"readable PNG (truncated render?); re-rendering")
+                p.unlink()
+                todo.append(n)
         else:
             todo.append(n)
 

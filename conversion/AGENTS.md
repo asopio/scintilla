@@ -149,7 +149,7 @@ pixi run python pdf_to_markdown_dsocr2.py input.pdf -o out/ --dpi 150 --start-pa
 ### What the pipeline does
 
 1. Uses `pdfinfo` to count pages.
-2. Renders requested pages to `pages/page-NN.png` with `pdftoppm` (parallel, cached; `--force` re-renders).
+2. Renders requested pages to `pages/page-NN.png` with `pdftoppm` (parallel, cached; `--force` re-renders). Cached PNGs are verified readable before reuse (`png_readable`): a render killed mid-write (e.g. node reboot) leaves a truncated PNG that OCR rejects forever with `400 image file is truncated`, so unreadable cache entries are re-rendered automatically.
 3. One chat completion per page image: prompt `<|grounding|>Convert the document to markdown.`, temperature 0, max_tokens 8180, `skip_special_tokens=false` (keeps the layout tokens).
 4. Writes the raw grounding dump `<stem>_dsocr2.md` with a preamble, `Page notes:` (blank scans) and `<!-- ==================== PAGE N ==================== -->` markers — same format as `Evian1992LHC_sample_dsocr2.md`.
 5. Crops each `<|ref|>image<|/ref|><|det|>` box (normalized 0–999 of the page image) from the rendered page into `figures/page-NN-fKK.png` and records `figures_manifest.json` (schema of `example_docs/evian/figures_manifest.json`, `rotated_input` always false).
@@ -194,6 +194,15 @@ Stages (single-document script):
 
 The web renderer compiles `$…$` / `$$…$$` math with KaTeX, so the review step verifies it deterministically with the `markdown-katex` package's bundled KaTeX CLI (`pixi add --pypi markdown-katex`). `check_katex` extracts every math span — inline `$…$`, whole-line `$$…$$`, and mid-line `$$ … $$` (the `convert_math` convention); code fences/spans are ignored — and compiles each one directly via `markdown_katex.wrapper.tex2html`, the same backend the python-markdown extension uses internally. That per-formula call collects **all** failures in one pass, where a single `markdown.convert` would abort at the first error (forcing an O(broken × total) re-convert loop on math-heavy chunks). A 24 h content-addressed cache in `/tmp/mdkatex` makes repeats nearly free (~5 ms vs ~110 ms for the first spawn of the CLI). The check feeds both the deterministic validation that drives the loop and the agent's own `validate_markdown` tool (passed as `extra_checks`), so the agent sees each KaTeX parse error and can re-validate its fix.
 
+**Subprocess guard (hang protection).** `markdown_katex`'s `tex2html` spawns the node CLI with `sp.Popen(stdout=PIPE, stderr=PIPE)` and `proc.wait()` with **no timeout and no `stdin` override**. Two latent failure modes were observed live (2026-12-05): (a) the CLI inherited the batch job's pty as stdin and sat in its event loop for 18+ min with 0 CPU, freezing the whole document review (and, in a 256-worker sweep, the entire month); (b) the stock code waits for exit before draining the pipes, a pipe-buffer deadlock when a CLI error message exceeds 64 KB. `check_katex` therefore installs `_install_katex_subprocess_guard`, which replaces `wrapper._write_tex2html` with a drop-in that runs the CLI with `stdin=DEVNULL` and `communicate(timeout=_KATEX_NODE_TIMEOUT_S)` (120 s), killing and reporting a per-formula `KatexError` on expiry. This is the same monkeypatch pattern already used to throttle the package's per-call cache cleanup (`_install_throttled_katex_cleanup`).
+
+### Review loop safety (hang protection)
+
+The agentic review is where multi-hour wedges have been observed, so it is bounded at two levels:
+
+- **Thinking disabled.** The review `ChatOpenAI` is built with `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` (both `pdf_to_markdown_dsocr2_qwen.py` and the `_fast.py` `_CollateContext.review_llm`). The collation stage already did this; the review agent previously used the server default (thinking ON), so a single call in a ~260k-token context could stream for hours (observed 2026-12-05: 5.9–6.1 h per `llm_start` → `llm_end`, one call still open 5+ h later). Thinking is not needed for targeted markdown edits.
+- **Wall-clock cap per iteration.** `review_chunk` runs each `agent.invoke` via `_run_within_wallclock(..., REVIEW_INVOKE_TIMEOUT_S)` (30 min) on a daemon thread. A hung iteration (pod mid-restart, router dropping the request) is abandoned — `review_timeout` is logged for that chunk and the sweep keeps moving — instead of freezing all 256 workers. The daemon thread cannot hold the process open at exit; the orphaned in-flight request dies on its own socket timeout. `review_chunk` can therefore return `clean`, `dirty`, `agent_error`, **or `review_timeout`**.
+
 ### Review traces
 
 Each reviewed chunk's full agent conversation is written to `review_traces/NN_<stem>.jsonl` next to `review_log.jsonl`, via the LangChain callback API (the same hook LangSmith uses, but to a local file — no account/network). Events cover LLM prompts/responses (with token usage), every tool call (input + result), and graph runs.
@@ -213,6 +222,7 @@ In `pdf_to_markdown_dsocr2_qwen_fast.py`, as soon as a page's OCR completes, a f
 ### Key flags
 
 - `--max-review-iterations` — agentic review cap per chunk, default `3`.
+- `--qwen-tokenizer` — local path / HF repo for the token-budget tokenizer, when the served alias is not itself resolvable (default: the `--qwen-model` value). The router serves `qwen3.8-27b-fp8`, which is not on Hugging Face, so the local tokenizer load fails and the counter falls back to the (fast, heuristic) char/2.5 path; point this at a real Qwen3.8 tokenizer if exact counts are wanted. The `/tokenize` server fallback is also probed once and remembered (the GAIL router has no such endpoint, 404) so it cannot add a round trip to every count.
 - `--collation-workers` — (batch script) reserved collation threads, default `workers//16 + 1`.
 - `--description-workers` — (batch script) dedicated description-job pool, default `0` (share the OCR page pool).
 - `--skip-figure-descriptions` — (batch script) disable the Qwen figure-description pass (on by default).
