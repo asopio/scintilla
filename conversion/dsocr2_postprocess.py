@@ -233,7 +233,13 @@ def render_page(page: int, blocks, image_files: list[str] | None,
     img_idx = 0
     for btype, boxes, content in blocks:
         if btype == "image":
-            fname = image_files[img_idx] if image_files else None
+            # image_files may be shorter than the block count: a page with
+            # an unparseable det box drops out of the box match (or the
+            # fallback truncates at the crop count), so an out-of-range
+            # index means "no crop for this block", not a bug.
+            fname = (image_files[img_idx]
+                     if image_files and img_idx < len(image_files)
+                     else None)
             img_idx += 1
             if fname is None:
                 lines += [f"<!-- image (no extracted figure found): "
