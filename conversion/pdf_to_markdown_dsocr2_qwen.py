@@ -1428,6 +1428,12 @@ class ReviewTraceHandler(BaseCallbackHandler):
 
     def _emit(self, event, run_id=None, parent_run_id=None, name=None,
               tags=None, metadata=None, payload=None):
+        if self._fh.closed:
+            # The chunk was abandoned by the review wall-clock cap: the
+            # daemon thread is still unwinding and fires late callbacks.
+            # Drop them instead of raising on the closed handle (which
+            # LangChain would print as "Error in ReviewTraceHandler …").
+            return
         rec = {
             "event": event,
             "t": round(time.time() - self._start, 6),
