@@ -1493,11 +1493,22 @@ def main(argv: list[str] | None = None) -> int:
                       run_page_job)
 
             pages_done = 0
+            doc_results: list[tuple[str, str, str]] = []
 
             def progress() -> None:
                 """Consolidated progress line: pages, figure-description
-                pages, and hand-offs.  Printed on every description
-                completion and every 10 page completions."""
+                pages, hand-offs, and completed documents.  Printed on
+                every description completion and every 10 page
+                completions."""
+                # Non-blocking drain of finished collations so the
+                # completion count is current; the items keep flowing
+                # into doc_results, so the end-of-run summary is
+                # unaffected.
+                while True:
+                    try:
+                        doc_results.append(results.get_nowait())
+                    except queue.Empty:
+                        break
                 elapsed = time.time() - t_start
                 d_requested = sum(s.desc_requested for s in doc_states)
                 d_settled = sum(s.desc_done + s.desc_failed
@@ -1512,11 +1523,14 @@ def main(argv: list[str] | None = None) -> int:
                                  + "; ")
                 else:
                     page_part = ""
+                docs_done = sum(1 for s, _n, _i in doc_results
+                                if s in ("ok", "dirty"))
                 print(f"Progress: {page_part}"
                       f"{d_settled}/{d_requested} pages described"
                       + (f" ({d_failed} failed)" if d_failed else "")
                       + f"; {handed}/{len(doc_states)} document(s) "
-                        f"handed off for review")
+                        f"handed off for review"
+                      + f"; {docs_done} document(s) reviewed and completed")
 
             while outstanding > 0:
                 kind, state, job, payload = completions.get()
@@ -1628,7 +1642,6 @@ def main(argv: list[str] | None = None) -> int:
                     progress()
 
     # ---- drain the collation workers ---------------------------------------
-    doc_results: list[tuple[str, str, str]] = []
     if collators:
         for _ in collators:
             requests.put(None)
