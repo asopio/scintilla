@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch DSOCR2 OCR + Qwen3.8 collation: PDFs -> canonical Markdown,
+"""Batch DSOCR2 OCR + Qwen collation: PDFs -> canonical Markdown,
 parallel page processing + dedicated collation workers.
 
 A batch-oriented re-architecture of ``pdf_to_markdown_dsocr2_qwen.py``
@@ -14,7 +14,7 @@ following the workflow of ``pdf_md_convert_vlm_fast.py``:
   * as soon as a page's OCR completes, a figure-description job (same
     pool by default; ``--description-workers N`` with N > 0 gives them
     a dedicated N-thread pool so they never queue behind OCR) sends
-    the whole rendered page image plus the page's OCR text to Qwen3.8,
+    the whole rendered page image plus the page's OCR text to Qwen,
     which returns one concise description per figure block in a fixed
     JSON schema (``desc_figure_1``, ``desc_figure_2``, ...); the values
     are cached in the per-page manifest (a ``"description"`` field on
@@ -36,14 +36,14 @@ following the workflow of ``pdf_md_convert_vlm_fast.py``:
 
       1.5  raw dump + figure-manifest assembly +
            ``dsocr2_postprocess.postprocess()`` -> ``md/<stem>_dsocr2.md``
-      2    Qwen3.8 collation (diff/full, chunked by the mandatory
+      2    Qwen collation (diff/full, chunked by the mandatory
            client-side token budget guard) -> ``md_chunks/NN_<stem>.md``
-      3    Qwen3.8 agentic per-chunk review (deepagents)
+      3    Qwen agentic per-chunk review (deepagents)
       4    deterministic merge -> ``md/<stem>_qwen_final.md`` + global
            checks + ``collate_report.json``
 
   Because the pool and the collation workers hit different models
-  (DSOCR2 for OCR, Qwen3.8 for collation), OCR of later documents
+  (DSOCR2 for OCR, Qwen for collation), OCR of later documents
   overlaps with collation of earlier ones.  Each document's pipeline
   stays sequential (one worker owns it at a time); with more than one
   collation worker, different documents' Qwen jobs may also run
@@ -1072,10 +1072,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "OCR, no collation")
     # stage 2 (Qwen collation, on the collation worker threads)
     p.add_argument("--qwen-base-url", default="http://127.0.0.1:8008/v1",
-                   help="OpenAI-compatible base URL of the Qwen3.8 "
+                   help="OpenAI-compatible base URL of the Qwen "
                         "endpoint (plain vLLM pod, or the shared GAIL "
                         "LLM router; default: %(default)s)")
-    p.add_argument("--qwen-model", default="qwen3.8-27b-fp8",
+    p.add_argument("--qwen-model", default="qwen4-35b-a3b-fp8", # default="qwen3.8-27b-fp8",
                    help="served Qwen model name (default: %(default)s)")
     p.add_argument("--qwen-tokenizer", default=None,
                    help="local path or HF repo name for the token-budget "
@@ -1376,7 +1376,7 @@ def main(argv: list[str] | None = None) -> int:
                                   or 1))
     n_collators = (0 if (args.dry_run or not doc_states)
                    else min(collation_workers, len(doc_states)))
-    print(f"DSOCR2 + Qwen3.8 batch workflow: {len(documents)} document(s), "
+    print(f"DSOCR2 + Qwen batch workflow: {len(documents)} document(s), "
           f"{pages_total} page(s) requested, {len(skipped_docs)} "
           f"already done")
     if args.dry_run:
