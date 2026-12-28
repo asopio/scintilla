@@ -7,14 +7,23 @@ family) sit behind CERN single-sign-on.  The download script
 session cookie (INVENIOSESSION) that the SSO login issues.  This helper is
 the optional, human-assisted way to OBTAIN that cookie:
 
-  1. It opens a real Chromium window pointed at the CDS sign-in portal
-     (https://cds.cern.ch/youraccount/login).
+  1. It opens ONE real Chromium window pointed at the CDS sign-in portal
+     (https://cds.cern.ch/youraccount/login).  That single tab is yours:
+     the helper never navigates or touches it.
   2. CDS hands the browser its Keycloak "Sign in to CERN" page.
   3. You log in normally (username/password + any 2FA) in the window.
-  4. A hidden second tab verifies the session is actually AUTHENTICATED by
-     polling an SSO-gated CDS URL (anonymous -> Keycloak login page, logged
-     in -> real data).  Once it flips, the CDS session cookies are saved to
-     a file the script can reuse.
+  4. Out of band -- with NO extra tab -- a background probe fetches an
+     SSO-gated CDS URL through the browser context's cookie jar every
+     few seconds (anonymous -> login page, logged in -> real MARC XML).
+     The moment a probe gets XML, the session cookies are saved and the
+     window closes by itself.
+
+  Because the probe needs no tab of its own, accidentally closing the
+  login window cannot break the recognition: probes keep running for a
+  short grace period after the close (a window closed right after a
+  successful login still saves), and a login tab stuck on auth.cern.ch
+  cannot deadlock the wait -- the probe's own redirect chains complete
+  the OIDC callback anyway.
 
   Note: Invenio issues the INVENIOSESSION cookie to EVERY visitor, including
   anonymous ones -- so "the cookie appeared" is NOT proof of a login.  That is
@@ -139,66 +148,33 @@ def _no_display_hint():
     )
 
 
-def _verify_once(verify_page, verify_url, host):
-    """Run one probe of the SSO-gated URL in the hidden tab.
+def _classify_response(body, ctype, final_url, status, host):
+    """Classify one verification probe's answer -> (state, detail).
 
-    Returns (state, detail):
-      state:  'authenticated' | 'login_page' | 'anubis' | 'error'
+      state:  'authenticated' | 'login_page' | 'anubis'
       detail: human-readable diagnostics (status, content-type, final URL)
 
     The test is POSITIVE and reads the RAW network body -- exactly the bytes
-    the server sent, i.e. what the urllib-based downloader will see.  (The
-    browser's DOM serialization of an XML document is unreliable, so it is
-    only a fallback.)  The verify URL is an `of=xm` search, so a genuine
-    session is answered with MARC XML: an XML declaration followed by
-    <collection>/<record>.  Every anonymous outcome -- the Keycloak form,
-    Invenio's CDS-hosted sign-in interstitial, the Anubis anti-bot page, an
-    error page -- is HTML, so it can never be mistaken for a login.
+    the server sent, i.e. what the urllib-based downloader will see.  The
+    verify URL is an `of=xm` search, so a genuine session is answered with
+    MARC XML: an XML declaration followed by <collection>/<record>.  Every
+    anonymous outcome -- the Keycloak form, Invenio's CDS-hosted sign-in
+    interstitial, the Anubis anti-bot page, an error page -- is HTML, so it
+    can never be mistaken for a login.
 
     Order matters: the XML structure is checked BEFORE the Anubis markers,
     because a real MARC record could itself contain the word 'anubis'
     (ANUBIS is a CERN experiment name) and must not read as a bot challenge.
     """
-    try:
-        response = verify_page.goto(verify_url, wait_until="domcontentloaded", timeout=30000)
-    except Exception as error:
-        return "error", str(error).splitlines()[0][:120]
-    status = ""
-    ctype = ""
-    if response is not None:
-        try:
-            status = str(response.status)
-        except Exception:
-            pass
-        try:
-            ctype = (response.headers.get("content-type") or "").split(";")[0].lower()
-        except Exception:
-            pass
-    # The raw body as sent by the server; fall back to the DOM if the
-    # response object did not keep it.
-    body = ""
-    if response is not None:
-        try:
-            body = response.text()
-        except Exception:
-            body = ""
-    if not body:
-        try:
-            body = verify_page.content()
-        except Exception:
-            body = ""
-    final_url = verify_page.url or ""
-    detail = f"status={status or '?'}, ctype={ctype or '?'}, url={final_url[:90]}"
-    # Positive signal first: a MARC-XML answer means the SSO gate was passed.
-    # <collection> is the root of Invenio's search export -- no CDS HTML page
-    # has such a tag, so its presence alone is decisive.  <record> alone
-    # still asks for an XML context (declaration or content-type).
+    detail = (f"status={status or '?'}, "
+              f"ctype={(ctype or '').split(';')[0].strip() or '?'}, "
+              f"url={(final_url or '')[:90]}")
     head = body.lstrip("\ufeff \t\r\n")[:200].lower()
-    is_xml_doc = head.startswith("<?xml") or "xml" in ctype
+    is_xml_doc = head.startswith("<?xml") or "xml" in (ctype or "").lower()
     if "<collection" in body or ("<record" in body and is_xml_doc):
         return "authenticated", detail
     if any(m in body.lower() for m in ANUBIS_MARKERS):
-        return "anubis", detail + " (anti-bot challenge; the browser is solving it)"
+        return "anubis", detail + " (anti-bot challenge; retrying)"
     if final_url and urllib.parse.urlsplit(final_url).hostname != host:
         return "login_page", detail + " (bounced to SSO login flow)"
     if any(m in body for m in KEYCLOAK_MARKERS):
@@ -206,50 +182,115 @@ def _verify_once(verify_page, verify_url, host):
     return "login_page", detail + " (HTML answer on CDS host = sign-in interstitial)"
 
 
-def wait_for_authenticated(context, page, host, verify_url, timeout,
-                           grace=5.0, probe_interval=10.0):
+def _probe_session(context, verify_url, host):
+    """Run one verification probe WITHOUT touching any tab.
+
+    Uses context.request -- Playwright's API request context, which shares
+    the browser context's cookie jar but is completely tab-less.  Returns
+    (state, detail) with state 'authenticated' | 'login_page' | 'anubis' |
+    'error' | 'closed'.
+
+    A pleasant side effect: if the Keycloak session exists but the CDS OIDC
+    callback never ran (login tab stuck on auth.cern.ch), this probe's own
+    redirect chain completes the callback -- the authenticated
+    INVENIOSESSION lands in the shared jar and the next probe reads plain
+    MARC XML.
+    """
+    try:
+        response = context.request.get(verify_url, timeout=30000)
+    except Exception as error:
+        message = str(error).splitlines()[0][:120]
+        if "closed" in message.lower():
+            return "closed", message
+        return "error", message
+    try:
+        status = str(response.status)
+    except Exception:
+        status = ""
+    try:
+        ctype = response.headers.get("content-type", "")
+    except Exception:
+        ctype = ""
+    try:
+        body = response.text()
+    except Exception:
+        body = ""
+    try:
+        final_url = response.url
+    except Exception:
+        final_url = ""
+    return _classify_response(body, ctype, final_url, status, host)
+
+
+CLOSE_GRACE = 10.0  # seconds to keep probing after the login window is closed
+
+
+def _short_url(page):
+    """The page's URL without its query, for heartbeats (never raises)."""
+    try:
+        url = page.url or ""
+    except Exception:
+        return "(unavailable)"
+    return (url.split("?")[0][:70] or "(blank)")
+
+
+def wait_for_login(context, page, host, verify_url, timeout,
+                   grace=5.0, probe_interval=5.0, close_grace=CLOSE_GRACE):
     """Wait until the browser context carries an authenticated CDS session.
 
-    Returns (authenticated: bool, last_detail: str).
+    Returns (verified: bool, last_detail: str).
 
-    A hidden second tab polls the SSO-gated URL every probe_interval
-    seconds -- UNCONDITIONALLY, not only while the main tab is on the CDS
-    host.  Gating on the main tab used to deadlock: if the main tab stayed
-    on auth.cern.ch after a successful login (stuck 'sign-in complete'
-    page, lost redirect), no probe ever ran and a perfectly good session
-    was lost at timeout.
-
-    Unconditional probing is safe and actually helps:
-      * while the user is mid-flow, the probe's own parallel OIDC handshake
-        just sees the Keycloak login page (and mints a
-        mod_auth_openidc_state_* nonce -- filtered out at save time);
-      * the moment the auth.cern.ch session cookie exists (user finished
-        2FA), the NEXT probe's parallel handshake auto-completes and the
-        verify tab is handed the MARC XML -- even if the user's own tab
-        never redirects back to CDS.
-    The user's login window is never touched; the heartbeats report where
-    the main tab is and what the last probe saw.
+    SINGLE-TAB design: the user's one and only tab belongs to the human
+    (the SSO login); verification runs out-of-band via context.request,
+    which shares the context's cookie jar but needs no tab.  Consequences:
+      * nothing extra appears on screen -- friendly over X11 forwarding;
+      * the helper never navigates or disturbs the login tab;
+      * closing the login tab cannot break recognition: probes keep
+        running (faster) for close_grace seconds after the close, so a
+        window closed right after a successful login still saves;
+      * a login tab stuck on auth.cern.ch cannot deadlock the wait --
+        the probes' own redirect chains complete the OIDC callback.
+    While the user is mid-flow, anonymous probes just see the login page
+    (each mints a mod_auth_openidc_state_* nonce -- harmless, filtered
+    out at save time).
     """
     start = time.time()
     deadline = start + timeout
     last_detail = "starting"
     last_print = 0.0
     last_probe = 0.0
-    with context.new_page() as verify_page:
-        while time.time() < deadline:
-            now = time.time()
-            if now - start >= grace and now - last_probe >= probe_interval:
-                last_probe = now
-                state, last_detail = _verify_once(verify_page, verify_url, host)
-                if state == "authenticated":
-                    return True, last_detail
-            if now - last_print >= 15.0:
-                main_url = (page.url or "").split("?")[0][:80] or "(blank)"
-                print(f"  ... still waiting (main tab: {main_url}; "
-                      f"last probe: {last_detail})")
-                last_print = now
-            time.sleep(2.0)
-    return False, last_detail
+    closed_at = None
+    while time.time() < deadline:
+        now = time.time()
+        try:
+            tab_gone = page.is_closed()
+        except Exception:
+            tab_gone = True
+        if tab_gone:
+            if closed_at is None:
+                closed_at = now
+                print(f"\nThe login window was closed; giving the session "
+                      f"{close_grace:.0f}s to verify anyway ...")
+            elif now - closed_at > close_grace:
+                return False, (f"login window was closed before the session "
+                               f"verified (last probe: {last_detail})")
+        # Probe on a fixed cadence -- regardless of where (or whether) the
+        # tab is; that is what makes the whole thing tab-crash-proof.
+        interval = 2.0 if tab_gone else probe_interval
+        if now - start >= grace and now - last_probe >= interval:
+            last_probe = now
+            state, last_detail = _probe_session(context, verify_url, host)
+            if state == "authenticated":
+                return True, last_detail
+            if state == "closed" and closed_at is None:
+                closed_at = now  # browser/context itself went away
+        if now - last_print >= 15.0:
+            where = "closed" if closed_at is not None else _short_url(page)
+            print(f"  ... waiting (login tab: {where}; "
+                  f"last probe: {last_detail})")
+            last_print = now
+        time.sleep(1.0)
+    return False, f"timed out after {timeout}s (last probe: {last_detail})"
 
 
 def save_cookies(context, host, out_path):
@@ -443,8 +484,9 @@ def main(argv=None):
     parser.add_argument(
         "--verifyUrl",
         default=DEFAULT_VERIFY_URL,
-        help="An SSO-gated CDS URL used to verify the login (a hidden tab "
-        "polls it; anonymous -> Keycloak page, logged in -> real data). "
+        help="An SSO-gated CDS URL used to verify the login (polled "
+        "out-of-band through the browser context's cookie jar -- no extra "
+        "tab is opened; anonymous -> login page, logged in -> real data). "
         "Keep it on a collection your account can read. "
         f"Default: {DEFAULT_VERIFY_URL.replace('%', '%%')}",
     )
@@ -512,27 +554,25 @@ def main(argv=None):
             context = browser.new_context()
             page = context.new_page()
             page.goto(args.url, wait_until="domcontentloaded")
-            print("Opened a browser window at:")
+            print("Opened the login window at:")
             print(f"    {args.url}")
-            print("Complete the CERN SSO login in that window (username/password")
-            print("+ any 2FA). A second tab silently verifies the session is")
-            print("authenticated: it refreshes every ~10s and looks for a real")
-            print("data answer (the XML search result), not a login page.")
-            print("Leave both windows alone; I will save the CDS cookie the")
-            print("moment the session verifies, even if your tab does not")
-            print("redirect back to CDS on its own.")
+            print("Complete the CERN SSO login there (username/password + any")
+            print("2FA).  This single tab is yours -- the helper never touches")
+            print("it.  A background check verifies the session every few")
+            print("seconds (out-of-band, no extra tab); once verified it saves")
+            print("the cookies and closes this window by itself.  Accidentally")
+            print("closing the window is survived: it keeps checking briefly.")
             print(f"Waiting up to {args.timeout}s ...")
-            authenticated, last_detail = wait_for_authenticated(
+            verified, last_detail = wait_for_login(
                 context, page, args.host, args.verifyUrl, args.timeout
             )
-            if not authenticated:
+            if not verified:
                 print(
-                    f"\nTimed out: the session never verified as authenticated\n"
-                    f"(last probe: {last_detail}).\n"
-                    "Check the 'main tab:' lines above: if your tab was on\n"
-                    "auth.cern.ch in a stuck state, or on a CDS page that\n"
-                    "looked logged-in, re-run and paste that output. An\n"
-                    "anonymous session is not enough -- CDS issues\n"
+                    f"\nNo cookie file written: the session was not verified.\n"
+                    f"({last_detail})\n"
+                    "If the login did complete, re-run and watch the 'last\n"
+                    "probe' lines -- they show exactly what CDS answers with.\n"
+                    "An anonymous session is not enough: CDS issues\n"
                     "INVENIOSESSION to every visitor.",
                     file=sys.stderr,
                 )
