@@ -38,6 +38,12 @@ It includes:
   proof-of-work automatically and can reach **restricted / ATLAS-internal
   collections** (e.g. `ATLAS Communications Physics`) by replaying a CERN
   SSO session cookie (`--cookie` / `--cookieFile`; see below).
+- `export_cds_metadata.py` — companion to `export_cds_pdfs.py`: fetches every
+  record's full MARC metadata **plus the Discussion (comments) tab** to JSON
+  (JSONL or JSON array), resumable by recid and parallelised with `--workers`.
+  `--partitionByYear DIR` mirrors a year-organised PDF layout, writing
+  `DIR/<year>/metadata.jsonl` with the year taken from the ATL-COM-PHYS report
+  number (the same key the year directories were organised by).
 - `cds_login_helper.py` — one-shot Playwright helper that logs in to CDS in a
   browser and saves the `INVENIOSESSION` cookie to a file for
   `export_cds_pdfs.py --cookieFile`.  Also has a `--manual` mode for machines
@@ -64,6 +70,15 @@ capture the cookie with `cds_login_helper.py` (or your browser), then:
 export_cds_pdfs.py "ATLAS Communications Physics" \
     --outputDir atlas_pdfs --cookieFile cds_cookies.txt
 export_cds_pdfs.py --checkAuth --cookieFile cds_cookies.txt   # verify the session
+```
+
+The same cookie mechanism drives the metadata exporter, including a
+year-partitioned sweep next to the year-organised PDFs:
+
+```
+export_cds_metadata.py "ATLAS Communications Physics" \
+    --cookieFile cds_cookies.txt --workers 6 \
+    --partitionByYear /global/homes/a/asopio/atlas/datasets/cds/acp
 ```
 
 CERN SSO sessions expire after a few hours, so re-export the cookie when a run
