@@ -33,13 +33,50 @@ extraction models.
 The `download/` module contains corpus-ingestion and batch-operations tools.
 It includes:
 
+- `export_cds_pdfs.py` for downloading the latest PDF of every record in a
+  CERN Document Server (CDS) collection. It solves CDS's Anubis anti-bot
+  proof-of-work automatically and can reach **restricted / ATLAS-internal
+  collections** (e.g. `ATLAS Communications Physics`) by replaying a CERN
+  SSO session cookie (`--cookie` / `--cookieFile`; see below).
+- `cds_login_helper.py` — one-shot Playwright helper that logs in to CDS in a
+  browser and saves the `INVENIOSESSION` cookie to a file for
+  `export_cds_pdfs.py --cookieFile`.  Also has a `--manual` mode for machines
+  without a display: log in in your own browser, paste the cookie value, and
+  it is verified against live CDS before saving.
 - `export_category_pdfs.py` for retrieving presentation PDFs from Indico
 - `download_recent_hepex_arxiv.py` for building arXiv-based corpora
 - `batch_pdf_md_convert.py` for batch conversion workflows
 - `check_jobs_running.py` for monitoring long-running conversion jobs
+- `batch_dl_cds.sh` — batch driver sweeping CDS collections year by year
+- `ssh_connect_proxy.py` — stdlib CONNECT proxy for tunneling CDS traffic via
+  an ssh hop (off-site use)
 
 This layer supports both continuous ingestion of meeting material and one-off
 collection of larger document sets.
+
+**Restricted (ATLAS-internal) CDS collections.** CDS is legacy Invenio gated
+by CERN single-sign-on: there is no REST/API-token layer, so the credential is
+the `INVENIOSESSION` cookie the SSO login issues. Log in to
+`https://cds.cern.ch` (on a machine with a display — CERN SSO enforces 2FA),
+capture the cookie with `cds_login_helper.py` (or your browser), then:
+
+```
+export_cds_pdfs.py "ATLAS Communications Physics" \
+    --outputDir atlas_pdfs --cookieFile cds_cookies.txt
+export_cds_pdfs.py --checkAuth --cookieFile cds_cookies.txt   # verify the session
+```
+
+CERN SSO sessions expire after a few hours, so re-export the cookie when a run
+fails with exit code 5. No browser is needed at download time.
+
+On a machine with no display (login node, agent shell), skip the automated
+browser entirely with `--manual` mode: log in to `https://cds.cern.ch` in your
+own browser, copy the `INVENIOSESSION` value (DevTools → Application → Cookies)
+and paste it in — the helper verifies it against live CDS before saving:
+
+```
+cds_login_helper.py --manual --out cds_cookies.txt
+```
 
 ### `database/`
 

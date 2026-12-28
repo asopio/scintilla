@@ -24,3 +24,8 @@ DeepSeek_OCR2_paper.txt
 # logs / traces
 *.log
 sessiontrace_ocr.txt
+
+# CDS SSO session cookies exported by download/cds_login_helper.py
+# (secret-ish, short-lived: never commit them)
+cds_cookies.txt
+*_cookies.txt

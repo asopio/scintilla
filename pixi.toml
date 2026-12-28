@@ -10,8 +10,18 @@ version = "0.1.0"
 [dependencies]
 poppler = ">=26.9.0,<27"
 python = ">=3.15,<3.16"
+pycairo = "==1.29.2"
+pip = ">=26.2.2,<27"
+# NOTE: Python `playwright` is a PyPI package only -- it lives in
+# [pypi-dependencies] below.  The conda-forge `playwright` package is the
+# Node.js CLI (depends on nodejs, installs lib/node_modules/playwright) and
+# provides NO Python module, so `import playwright` fails if you add it here.
 
 [pypi-dependencies]
+# Playwright (Python) for download/cds_login_helper.py -- the CDS SSO
+# cookie-export helper.  Run `pixi run playwright install chromium` once
+# (needs a display machine) to fetch the browser.
+playwright = ">=1.65.1,<2"
 # BLEU is computed with nltk.translate.bleu_score; ROUGE-1/2/L is implemented
 # in evaluation/benchmark_similarity.py (nltk has no ROUGE module in any
 # modern release).
